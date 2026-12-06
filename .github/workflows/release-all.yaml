@@ -1,0 +1,185 @@
+# Release all: one button that starts a release for a Pineapple-of-Evolution group.
+#
+# Fire and forget. Choose all, ct, or ms. This workflow dispatches
+# create_new_version.yaml on main (create_release=true) in each repo in that
+# group and stops. It does not wait for those runs.
+#
+# dry_run defaults to true. A dry run prints the list and dispatches nothing.
+#
+# RELEASE_REPOS is "repo group", one per line, all under Pineapple-of-Evolution.
+# A '#' comment is skipped. The repo must have create_new_version.yaml with
+# the create_release input on main.
+#
+# Token. GITHUB_TOKEN cannot dispatch workflows in other repos.
+#   secrets.RELEASE_ALL_TOKEN
+#     fine-grained PAT, owner Pineapple-of-Evolution, the repos below,
+#     Actions: read and write.
+# Names only. No secret values live in this file.
+name: Release all
+run-name: Release all ${{ inputs.target }}${{ inputs.dry_run && ' (dry run)' || '' }} by @${{ github.actor }}
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Project group.
+        type: choice
+        default: all
+        options:
+          - all
+          - ct
+          - ms
+      dry_run:
+        description: Only list what would be released; dispatch nothing.
+        type: boolean
+        default: true
+# The PAT does the cross-repo POST. This workflow's GITHUB_TOKEN is not used.
+permissions: {}
+concurrency:
+  group: release-all
+  cancel-in-progress: false
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Parse the repo list
+        id: parse
+        env:
+          TARGET: ${{ inputs.target }}
+          RELEASE_REPOS: |
+            ct-data-scripts       ct
+            ct-binance-arbitrage  ct
+            ct-binance-balance    ct
+            ct-landing            ct
+            ms-admin-api          ms
+            ms-admin-spa          ms
+            ms-general-api        ms
+            ms-user-spa           ms
+        run: |
+          python3 - << 'PY'
+          import os
+          import re
+          import sys
+
+          owner = "Pineapple-of-Evolution"
+          name_re = re.compile(r"^[A-Za-z0-9._-]+$")
+          target = os.environ.get("TARGET", "").strip()
+          if not target:
+              print("::error::target input is empty", file=sys.stderr)
+              raise SystemExit(1)
+
+          selected = []
+          for raw in os.environ.get("RELEASE_REPOS", "").splitlines():
+              line = raw.split("#", 1)[0].strip()
+              if not line:
+                  continue
+              parts = line.split()
+              if len(parts) != 2 or not all(name_re.fullmatch(part) for part in parts):
+                  print(f"::error::Expected 'repo group' but got: {line}", file=sys.stderr)
+                  raise SystemExit(1)
+              repo, group = parts
+              if target == "all" or target == group:
+                  selected.append(f"{owner}/{repo}")
+          if not selected:
+              print(f"::error::No repositories selected for target: {target}", file=sys.stderr)
+              raise SystemExit(1)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write("repos<<EOF\n")
+              handle.write("\n".join(selected) + "\n")
+              handle.write("EOF\n")
+          print(f"Selected {len(selected)} for {target}:")
+          for name in selected:
+              print(f"  {name}")
+          PY
+
+      - name: Dispatch create_new_version
+        env:
+          REPOS: ${{ steps.parse.outputs.repos }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          RUN_ID: ${{ github.run_id }}
+          RELEASE_ALL_TOKEN: ${{ secrets.RELEASE_ALL_TOKEN }}
+        run: |
+          python3 - << 'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+
+          def summary(text):
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as handle:
+                  handle.write(text)
+
+          def redact(text):
+              secret = os.environ.get("RELEASE_ALL_TOKEN", "")
+              for value in (secret, secret.strip()):
+                  if value:
+                      text = text.replace(value, "***")
+              return text
+
+          repos = [line.strip() for line in os.environ.get("REPOS", "").splitlines() if line.strip()]
+          if not repos:
+              print("::error::No repositories to dispatch", file=sys.stderr)
+              raise SystemExit(1)
+
+          dry = os.environ.get("DRY_RUN") == "true"
+          summary(f"## Release all\n\nRun {os.environ.get('RUN_ID', '')}\n\n")
+          if dry:
+              summary("Dry run. Nothing was dispatched.\n\n")
+          elif not os.environ.get("RELEASE_ALL_TOKEN", "").strip():
+              summary("Missing token, so nothing was dispatched.\n")
+              print(
+                  "::error::RELEASE_ALL_TOKEN is empty. Create it on "
+                  "Pineapple-of-Evolution/gh-workflows with Actions: Read and write "
+                  "on the ct and ms repositories.",
+                  file=sys.stderr,
+              )
+              raise SystemExit(1)
+
+          failed = False
+          for repo in repos:
+              link = f"https://github.com/{repo}/actions/workflows/create_new_version.yaml"
+              if dry:
+                  print(f"would dispatch {repo}")
+                  summary(f"- would dispatch [{repo}]({link})\n")
+                  continue
+              # workflow_dispatch inputs are strings. "true" is what
+              # `gh workflow run -f create_release=true` sends.
+              env = os.environ.copy()
+              env["GH_TOKEN"] = os.environ["RELEASE_ALL_TOKEN"].strip()
+              env.pop("RELEASE_ALL_TOKEN", None)
+              proc = subprocess.run(
+                  [
+                      "gh",
+                      "api",
+                      "--include",
+                      "-X",
+                      "POST",
+                      f"repos/{repo}/actions/workflows/create_new_version.yaml/dispatches",
+                      "-f",
+                      "ref=main",
+                      "-f",
+                      "inputs[create_release]=true",
+                  ],
+                  text=True,
+                  capture_output=True,
+                  check=False,
+                  env=env,
+              )
+              status_line = (proc.stdout or "").split("\n", 1)[0].strip()
+              match = re.match(r"HTTP/\d+(?:\.\d+)?\s+(\d+)", status_line)
+              code = match.group(1) if match else ""
+              if proc.returncode == 0 and code == "204":
+                  print(f"✅ {repo}")
+                  summary(f"- ✅ [{repo}]({link})\n")
+                  continue
+              detail = redact(re.sub(r"\s+", " ", f"{proc.stderr or ''} {proc.stdout or ''}").strip())
+              if not detail:
+                  detail = f"gh exited {proc.returncode} with HTTP {code or 'no status'}"
+              print(f"::warning title={repo}::Dispatch failed: {detail}", file=sys.stderr)
+              summary(f"- ❌ [{repo}]({link}) — {detail}\n")
+              failed = True
+          if failed:
+              print("::error::One or more dispatches failed", file=sys.stderr)
+              raise SystemExit(1)
+          PY
