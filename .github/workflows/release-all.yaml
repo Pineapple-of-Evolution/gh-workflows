@@ -50,7 +50,6 @@ jobs:
             ct-data-scripts       ct
             ct-binance-arbitrage  ct
             ct-binance-balance    ct
-            ct-landing            ct
             ms-admin-api          ms
             ms-admin-spa          ms
             ms-general-api        ms
